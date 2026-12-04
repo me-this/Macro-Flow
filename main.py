@@ -2,12 +2,12 @@
 main.py - orchestrator. Run this on the GitHub Actions Windows RDP session.
 
 Runs two things concurrently for the whole session:
-  1. The dashboard API server (background thread) - always up, regardless
-     of whether a macro event is currently scheduled.
-  2. The scheduler loop (main thread) - finds the next event, logs a
-     countdown starting 30 minutes out, then launches execution on every
-     detected terminal at the right moment. Never exits on its own; if
-     there's nothing upcoming it just idles and rechecks periodically.
+  1. The dashboard API server (background thread) - always up.
+  2. The scheduler loop (main thread) - countdown, then launches execution
+     on every detected terminal. Never exits on its own.
+
+The tunnel is optional: if it fails to start, trading continues normally
+without the remote dashboard.
 """
 import subprocess
 import sys
@@ -17,8 +17,9 @@ from datetime import datetime, timedelta, timezone
 
 import config
 import api_server
-from terminal_detector import find_mt5_terminals
 import tunnel
+from terminal_detector import find_mt5_terminals
+
 
 def get_events_in_window(hours_ahead=6):
     now_utc = datetime.now(timezone.utc)
@@ -58,9 +59,6 @@ def run_event_on_all_terminals(event_name, release_time_utc):
 
 
 def countdown_and_launch(event_name, release_time_utc):
-    """Sleeps toward the event, logging a visible countdown starting
-    COUNTDOWN_LOG_START_SECONDS out, so a timezone bug shows up with
-    30 minutes to fix it instead of 2 seconds."""
     while True:
         now = datetime.now(timezone.utc)
         seconds_until = (release_time_utc - now).total_seconds()
@@ -77,7 +75,7 @@ def countdown_and_launch(event_name, release_time_utc):
             wait = seconds_until - config.COUNTDOWN_LOG_START_SECONDS
             print(f"[main] {event_name} is {wait/60:.1f} more minutes away "
                   f"before countdown logging starts.")
-            time.sleep(min(wait, 300))  # wake at least every 5 min so it stays visibly alive
+            time.sleep(min(wait, 300))
 
     run_event_on_all_terminals(event_name, release_time_utc)
 
@@ -86,12 +84,15 @@ def main():
     threading.Thread(target=api_server.run_api_server, daemon=True).start()
     print(f"[main] Dashboard API server running on port {config.DASHBOARD_API_PORT}.")
 
-    time.sleep(2)  # give Flask a moment to actually bind before bore tries to relay to it
-    bore_process, dashboard_url = tunnel.start_tunnel(config.DASHBOARD_API_PORT)
-    print(f"[main] ============================================")
-    print(f"[main] DASHBOARD READY: {dashboard_url}/")
-    print(f"[main] ============================================")
-    print(f"[main] Dashboard API server running on port {config.DASHBOARD_API_PORT}.")
+    time.sleep(2)
+    try:
+        tunnel_process, dashboard_url = tunnel.start_tunnel(config.DASHBOARD_API_PORT)
+        print(f"[main] ============================================")
+        print(f"[main] DASHBOARD READY: {dashboard_url}/")
+        print(f"[main] ============================================")
+    except Exception as e:
+        print(f"[main] WARNING: tunnel failed to start ({e}). The dashboard is NOT reachable "
+              f"remotely this session, but trading continues normally.")
 
     while True:
         events = get_events_in_window(hours_ahead=6)
