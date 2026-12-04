@@ -1,79 +1,67 @@
 """
-tunnel.py - downloads bore.exe if not already present, launches it as a
-background subprocess pointed at the dashboard API port, and parses the
-public bore.pub URL straight out of its own startup output.
-
-No manual PowerShell steps needed - main.py calls ensure_bore_binary()
-then start_tunnel() at startup and prints the URL immediately.
+tunnel.py - downloads cloudflared.exe if not present, starts a Cloudflare
+quick tunnel (no account needed) to the dashboard port, and reads the public
+URL from its output. Same interface as the bore version:
+start_tunnel(local_port) -> (process, url).
 """
 import os
 import re
 import subprocess
 import threading
 import urllib.request
-import zipfile
 
-BORE_ZIP_URL = "https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-pc-windows-msvc.zip"
-BORE_EXE_NAME = "bore.exe"
-BORE_ZIP_NAME = "bore_download.zip"
+CLOUDFLARED_URL = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
+CLOUDFLARED_EXE = "cloudflared.exe"
 
-
-def ensure_bore_binary():
-    """Downloads and unzips bore.exe into the current folder if it isn't
-    already there. Safe to call every run - skips the download if present."""
-    if os.path.exists(BORE_EXE_NAME):
-        print("[tunnel] bore.exe already present, skipping download.")
-        return BORE_EXE_NAME
-
-    print("[tunnel] Downloading bore.exe...")
-    urllib.request.urlretrieve(BORE_ZIP_URL, BORE_ZIP_NAME)
-
-    with zipfile.ZipFile(BORE_ZIP_NAME, "r") as z:
-        z.extractall(".")
-
-    os.remove(BORE_ZIP_NAME)
-
-    if not os.path.exists(BORE_EXE_NAME):
-        raise RuntimeError("bore.exe not found after extracting - the release archive layout may have changed.")
-
-    print("[tunnel] bore.exe ready.")
-    return BORE_EXE_NAME
+# (?!api\.) skips the api.trycloudflare.com address that appears in error messages
+URL_PATTERN = re.compile(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com")
 
 
-def start_tunnel(local_port, timeout_seconds=20):
-    """Launches bore.exe pointed at local_port, reads its stdout until the
-    public URL appears, and returns (process, url). Keeps draining stdout
-    in a background thread afterward so the subprocess never blocks on a
-    full output buffer during the session."""
-    exe_path = ensure_bore_binary()
+def ensure_binary():
+    if os.path.exists(CLOUDFLARED_EXE) and os.path.getsize(CLOUDFLARED_EXE) > 1_000_000:
+        print("[tunnel] cloudflared.exe already present, skipping download.")
+        return CLOUDFLARED_EXE
+
+    print("[tunnel] Downloading cloudflared.exe...")
+    urllib.request.urlretrieve(CLOUDFLARED_URL, CLOUDFLARED_EXE)
+
+    if not os.path.exists(CLOUDFLARED_EXE) or os.path.getsize(CLOUDFLARED_EXE) < 1_000_000:
+        raise RuntimeError("cloudflared.exe download looks incomplete.")
+
+    print("[tunnel] cloudflared.exe ready.")
+    return CLOUDFLARED_EXE
+
+
+def start_tunnel(local_port, timeout_seconds=40):
+    exe = ensure_binary()
 
     process = subprocess.Popen(
-        [exe_path, "local", str(local_port), "--to", "bore.pub"],
+        [exe, "tunnel", "--url", f"http://localhost:{local_port}", "--no-autoupdate"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
     )
 
-    url_pattern = re.compile(r"(bore\.pub:\d+)")
-    found_url = {"value": None}
+    found = {"value": None}
+    found_event = threading.Event()
 
     def drain_output():
         for line in process.stdout:
-            print(f"[bore] {line.rstrip()}")
-            if found_url["value"] is None:
-                match = url_pattern.search(line)
+            print(f"[cloudflared] {line.rstrip()}")
+            if found["value"] is None:
+                match = URL_PATTERN.search(line)
                 if match:
-                    found_url["value"] = f"http://{match.group(1)}"
+                    found["value"] = match.group(0)
+                    found_event.set()
 
-    reader_thread = threading.Thread(target=drain_output, daemon=True)
-    reader_thread.start()
-    reader_thread.join(timeout=timeout_seconds)
+    threading.Thread(target=drain_output, daemon=True).start()
 
-    if found_url["value"] is None:
+    if not found_event.wait(timeout=timeout_seconds):
+        process.kill()
         raise RuntimeError(
-            f"Could not detect bore's public URL within {timeout_seconds}s. "
-            "Check the [bore] log lines above for errors."
+            f"Could not detect the tunnel URL within {timeout_seconds}s. "
+            "Check the [cloudflared] log lines above for errors."
         )
 
-    return process, found_url["value"]
+    return process, found["value"]
